@@ -10,17 +10,16 @@ a database-like interface for querying past interactions.
 """
 
 import re
-from collections.abc import Collection
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
-from nooa.events import EventBase
+from nooa.config import TruncationConfig, effective
+from nooa.events import EventBase, PythonOutput
+from nooa.runtime._context_observation import observe_context
 from nooa.skill import Skill
+from nooa.snapshot import cut, render_output
 
 if TYPE_CHECKING:
-    from nooa.runtime.event_manager import EventManager
-
-    class _EventOwner(Protocol):
-        event_manager: "EventManager"
+    from nooa.agent import Agent
 
 
 _TAG_RE = re.compile(r"\d+(?:\.\.\d+)?")
@@ -62,6 +61,9 @@ class EventsApi(Skill):
         events[["2", "3", "4"]]                     # multiple tags
         "5" in events                               # existence check
 
+    Retrieve bounded Python output:
+        events.python_output_excerpt("17")          # labeled stdout for PythonOutput tag 17
+
     Access summary children:
         summary = events["1..22"]
         children = events[summary.children_tags]
@@ -94,7 +96,7 @@ class EventsApi(Skill):
         doc(self.events)
     """
 
-    def __init__(self, agent: "_EventOwner"):
+    def __init__(self, agent: "Agent"):
         self._manager = agent.event_manager
 
     def query(
@@ -102,7 +104,6 @@ class EventsApi(Skill):
         *,
         type: str | None = None,
         call_id: str | None = None,
-        related_call_ids: Collection[str] | None = None,
         execution_status: str | None = None,
         query: str | None = None,
         regex: bool = False,
@@ -115,9 +116,7 @@ class EventsApi(Skill):
 
         Args:
             type: Event type filter (e.g., "Task", "PythonOutput", "ToolCallEvent")
-            call_id: Exact originating call ID.
-            related_call_ids: Match any represented call ID, including mixed-call summaries.
-                None disables this filter; an empty collection matches nothing.
+            call_id: Call ID filter (matches metadata.call_id)
             execution_status: PythonOutput status filter (e.g. "error" or "complete")
             query: Text search (case-insensitive substring, or regex if regex=True)
             regex: If True, treat query as regex pattern
@@ -135,15 +134,16 @@ class EventsApi(Skill):
             events.query(query="error.*db", regex=True) # Regex search
             events.query(type="Task", call_id="abc")    # Combined (ANDed)
         """
-        return self._manager.filter(
+        result = self._manager.filter(
             type=type,
             call_id=call_id,
-            related_call_ids=related_call_ids,
             execution_status=execution_status,
             query=query,
             regex=regex,
             limit=limit,
         )
+        observe_context(self._manager, "query", events=result)
+        return result
 
     def get(self, key: str | list[str]) -> EventBase | list[EventBase] | None:
         """Get event(s) by tag or uuid.
@@ -176,8 +176,64 @@ class EventsApi(Skill):
                 event = self._manager.get(k)
                 if event is not None:
                     result.append(event)
+            observe_context(self._manager, "get", events=result, requested_count=len(key))
             return result
-        return self._manager.get(key)
+        event = self._manager.get(key)
+        observe_context(
+            self._manager, "get", events=() if event is None else (event,), requested_count=1
+        )
+        return event
+
+    def python_output_excerpt(self, tag: str) -> str:
+        """Retrieve one PythonOutput event by tag and return its labeled stdout excerpt.
+
+        The stdout excerpt is cut according to
+        ``effective(TruncationConfig).event_format.max_string`` and rendered
+        with an omission marker when it is longer than that configured limit.
+        A ``None`` limit returns the complete stdout. The event is retrieved
+        through the same archive-aware event manager used by ``get``.
+
+        Args:
+            tag: A single numeric event tag, such as ``"17"``. Summary ranges
+                and event UUIDs are not accepted.
+
+        Returns:
+            A labeled string containing the tag, execution status, and stdout.
+
+        Raises:
+            KeyError: If no event exists at ``tag``.
+            TypeError: If the event at ``tag`` is not a ``PythonOutput``.
+            ValueError: If ``tag`` is not a single numeric tag.
+
+        Example:
+            events.python_output_excerpt("17")
+            # PythonOutput tag="17" (execution_status=complete)
+            # stdout (bounded excerpt):\n...captured output...
+        """
+        normalized_tag = _normalize_tag("tag", tag)
+        if ".." in normalized_tag:
+            raise ValueError(f"Expected one numeric event tag, got {tag!r}.")
+
+        event = self.get(normalized_tag)
+        if event is None:
+            raise KeyError(f"No event with tag '{normalized_tag}'")
+        if not isinstance(event, PythonOutput):
+            raise TypeError(
+                f"Event at tag '{normalized_tag}' is {type(event).__name__}, not PythonOutput"
+            )
+
+        stdout = event.stdout
+        limit = effective(TruncationConfig).event_format.max_string
+        if limit is not None:
+            stdout = render_output(cut(stdout, head=limit - limit // 2, tail=limit // 2))
+        if not stdout:
+            stdout = "(empty)"
+
+        status = getattr(event.execution_status, "value", event.execution_status)
+        return (
+            f'PythonOutput tag="{normalized_tag}" (execution_status={status})\n'
+            f"stdout (bounded excerpt):\n{stdout}"
+        )
 
     def __getitem__(self, key: str | list[str]) -> EventBase | list[EventBase]:
         """Get event(s) by tag or uuid. Raises KeyError if not found.
@@ -202,12 +258,18 @@ class EventsApi(Skill):
             for k in key:
                 event = self._manager.get(k)
                 if event is None:
+                    observe_context(
+                        self._manager, "getitem", status="error", requested_count=len(key)
+                    )
                     raise KeyError(f"No event with tag or uuid '{k}'")
                 result.append(event)
+            observe_context(self._manager, "getitem", events=result, requested_count=len(key))
             return result
         event = self._manager.get(key)
         if event is None:
+            observe_context(self._manager, "getitem", status="error", requested_count=1)
             raise KeyError(f"No event with tag or uuid '{key}'")
+        observe_context(self._manager, "getitem", events=(event,), requested_count=1)
         return event
 
     def __contains__(self, key: str) -> bool:
